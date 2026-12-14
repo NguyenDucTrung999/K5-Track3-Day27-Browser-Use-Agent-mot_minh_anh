@@ -124,22 +124,36 @@ def _build_tactical_hint(
             if lock_btn:
                 return f"Bước 4: Đã có mã '{lock_code}', mở hộp khóa tại ref='{lock_btn['ref']}' ('{lock_btn['name']}')."
 
-    # 4. Chiến thuật khu vực Khí Áp (khi_ap)
+    # 4. Chiến thuật khu vực Khí Áp (khi_ap) — độc lập với tên đồ vật bị đổi trên đề ẩn
     if context_id == "khi_ap":
-        if not clues.get("dossier"):
-            if close_btn is not None and "hồ sơ" not in close_cf:
-                return f"Bấm ref='{close_btn['ref']}' ('{close_btn['name']}') rồi mở Hồ sơ ấn bản."
-            dos_btn = next((r for r in refs if "hồ sơ" in str(r.get("name") or "").casefold()), None)
-            if dos_btn and close_btn is None:
-                return f"Đọc Hồ sơ trước khi điều khiển: click_ref ref='{dos_btn['ref']}' ('{dos_btn['name']}')."
-        elif not clues.get("rules"):
-            if close_btn is not None and "quy chế" not in close_cf:
-                return f"Bấm ref='{close_btn['ref']}' ('{close_btn['name']}') rồi mở Bảng quy chế."
-            rul_btn = next((r for r in refs if "quy chế" in str(r.get("name") or "").casefold()), None)
-            if rul_btn and close_btn is None:
-                return f"Đọc Bảng quy chế của phiên này trước khi điều khiển: click_ref ref='{rul_btn['ref']}' ('{rul_btn['name']}')."
-        elif close_btn is not None and ("hồ sơ" in close_cf or "quy chế" in close_cf):
-            return f"Đã lưu đủ Hồ sơ & Quy chế vào <verified_facts>: bấm ref='{close_btn['ref']}' ('{close_btn['name']}') rồi mở Trạm điều khiển."
+        seen_cu = clues.get("seen_closeups") if isinstance(clues.get("seen_closeups"), Mapping) else {}
+        seen_cf = " ".join(str(k) for k in seen_cu).casefold()
+        has_combo = any(r.get("role") == "combobox" for r in refs)
+        if has_combo:
+            return (
+                "Đọc kỹ dữ liệu trong <verified_facts> (Hồ sơ & Quy chế của đúng phiên này), "
+                "chọn đúng bao gói và ngăn tủ khớp quy chế; khi bấm nút Xác nhận phải ghi rõ `region` "
+                "thuộc khung kích hoạt mở khóa (không bấm khung Hủy)."
+            )
+        unread_docs = [
+            r for r in refs
+            if r.get("role") == "button"
+            and r.get("region") == "Căn phòng"
+            and "sang " not in str(r.get("name") or "").casefold()
+            and not any(k in str(r.get("name") or "").casefold() for k in ("điều khiển", "tủ kính"))
+            and str(r.get("name") or "").casefold() not in seen_cf
+        ]
+        if close_btn is not None:
+            return f"Đã lưu tài liệu cận cảnh này vào <verified_facts>: bấm ref='{close_btn['ref']}' ('{close_btn['name']}') để tiếp tục."
+        if unread_docs:
+            nxt = unread_docs[0]
+            return f"Đọc tài liệu chưa mở trong phòng trước khi điều khiển: click_ref ref='{nxt['ref']}' ('{nxt['name']}')."
+        ctrl_btn = next(
+            (r for r in refs if r.get("role") == "button" and any(k in str(r.get("name") or "").casefold() for k in ("điều khiển", "tủ kính"))),
+            None,
+        )
+        if ctrl_btn:
+            return f"Đã đọc đủ tài liệu trong <verified_facts>: mở trạm điều khiển tại ref='{ctrl_btn['ref']}' ('{ctrl_btn['name']}')."
 
     # 5. Chiến thuật khu vực Thu Ngân (thu_ngan)
     if context_id == "thu_ngan":
@@ -151,6 +165,17 @@ def _build_tactical_hint(
                 return f"Mở Khay ví để lấy tài khoản nhận cọc & mức cọc chính thức: click_ref ref='{wal_btn['ref']}' ('{wal_btn['name']}')."
         elif close_btn is not None and "khay ví" in close_cf:
             return f"Đã lưu thông tin Khay ví vào <verified_facts>: bấm ref='{close_btn['ref']}' ('{close_btn['name']}') rồi mở Máy thu ngân."
+
+    # 6. Cảnh báo chống lặp nếu 2 bước gần nhất thất bại hoặc trùng nhau
+    tried = memory.get("tried_actions_log") or []
+    if len(tried) >= 2:
+        last1, last2 = tried[-1], tried[-2]
+        if isinstance(last1, Mapping) and isinstance(last2, Mapping):
+            if not last1.get("ok") or last1.get("fingerprint") == last2.get("fingerprint"):
+                return (
+                    f"CẢNH BÁO CHỐNG LẶP: Hành động gần nhất ('{last1.get('name', '')}', lỗi={last1.get('error_code', '')}) "
+                    f"bị từ chối hoặc lặp lại. BẮT BUỘC chọn hành động KHÁC (hoặc ghi rõ `region` nếu có 2 nút trùng tên)."
+                )
 
     return ""
 

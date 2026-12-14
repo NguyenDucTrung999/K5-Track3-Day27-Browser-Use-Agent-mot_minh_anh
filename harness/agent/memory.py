@@ -153,9 +153,33 @@ def update_memory(
         if isinstance(r, Mapping) and str(r.get("name") or "").startswith("Cất lại:")
     ]
     closeup_cf = " ".join(closeup_names).casefold()
+    seen_closeups = clues.setdefault("seen_closeups", {})
+    if isinstance(seen_closeups, dict) and closeup_names:
+        cu_title = closeup_names[0].replace("Cất lại:", "", 1).strip()
+        cu_body = " | ".join(
+            ln.strip() for ln in text.splitlines()[2:]
+            if ln.strip() and "cất lại" not in ln.casefold()
+        )[:500]
+        if cu_title and cu_body:
+            seen_closeups[cu_title] = cu_body
+            # Lưu tự động mọi tài liệu đọc được để không phụ thuộc tên đồ vật cố định
+            is_interactive_panel = any(
+                r.get("role") in ("combobox", "textbox", "checkbox")
+                or "bánh số" in str(r.get("name") or "").casefold()
+                for r in refs if isinstance(r, Mapping)
+            )
+            if not is_interactive_panel and cu_title not in ("Hộp khoá đồng", "Ổ khoá đồng 3 bánh số"):
+                _put_verified(
+                    memory,
+                    f"doc_{len(seen_closeups)}_{cu_title[:24]}",
+                    f"[{cu_title}]: {cu_body}",
+                    durability="durable",
+                    channel="note_summary",
+                    step=step,
+                )
 
     drawer_m = re.search(
-        r"(?:ngăn\s*(?:kệ\s*)?số|chữ\s*số\s*đầu[^\d\n]{0,30})\s*[:\-]?\s*(\d)\b",
+        r"(?:ngăn\s*(?:kệ\s*)?số|chữ\s*số\s*đầu[^\d\n]{0,30}|mã\s*ngăn[^\d\n]{0,20})\s*[:\-]?\s*(\d)\b",
         text,
         re.IGNORECASE,
     )

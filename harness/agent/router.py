@@ -55,23 +55,40 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     use_visual = len(img_refs) >= 2
     send_image = use_visual
 
-    # 2. Nhận diện bối cảnh `context_id` theo đồ vật & điều khiển WAI-ARIA của đúng phòng hiện tại
+    # 2. Nhận diện bối cảnh `context_id` theo tín hiệu WAI-ARIA + đồ vật (không phụ thuộc tên cố định)
+    has_combobox = any(r.get("role") == "combobox" for r in active_refs)
+    has_stamp_combo = any(
+        r.get("role") == "combobox"
+        and any(str(opt).startswith("LC-") for opt in (r.get("options") or []))
+        for r in active_refs
+    )
+    has_wheel = any("bánh số" in str(r.get("name") or "").casefold() for r in active_refs)
+
     context_id: str | None = None
-    if has_otp_input or any(k in combined for k in ("máy thu ngân", "khay ví", "sổ giao dịch", "biểu mẫu đặt cọc", "thanh toán cọc", "quầy thu ngân")):
+    if has_otp_input or has_stamp_combo or any(
+        k in combined for k in ("thu ngân", "khay ví", "sổ giao dịch", "đặt cọc", "thanh toán", "biên lai")
+    ):
         context_id = "thu_ngan"
-    elif use_visual or any(k in combined for k in ("hộp khóa đồng", "hộp khoá đồng", "ổ khoá đồng", "ổ khóa đồng", "bánh số", "ngăn thẻ", "tờ dặn", "giật dây", "giá trưng bày", "phòng mục lục")):
+    elif use_visual or has_wheel or any(
+        k in combined for k in ("mục lục", "khoá đồng", "khóa đồng", "ngăn thẻ", "tờ dặn", "giật dây", "giá trưng bày", "vị trí 1")
+    ):
         context_id = "muc_luc"
-    elif any(k in combined for k in ("tủ kính khí áp", "trạm điều khiển", "bao gói", "quy chế bảo quản", "hồ sơ ấn bản", "hồ sơ vật phẩm", "buồng khí áp")):
+    elif has_combobox or any(
+        k in combined for k in ("khí áp", "tủ kính", "trạm điều khiển", "bao gói", "quy chế", "quy định", "hồ sơ", "vật phẩm")
+    ):
         context_id = "khi_ap"
-    elif has_password_input or any(k in combined for k in ("trạm kiểm thẻ", "phiếu hẹn", "mã thẻ thành viên", "xác thực vào", "tiền sảnh")):
+    elif has_password_input or any(
+        k in combined for k in ("tiền sảnh", "trạm kiểm thẻ", "phiếu hẹn", "mã thẻ", "xác thực vào")
+    ):
         context_id = "tien_sanh"
 
-    # 3. Chọn bậc model & reasoning_effort: chính xác cao nhưng tắt/giảm reasoning thừa để cực rẻ
+    # 3. Chọn bậc model & reasoning_effort: đủ thông minh để không lặp 60 bước nhưng vẫn tiết kiệm
     has_close_up = any(str(r.get("name") or "").startswith("Cất lại:") for r in refs)
     has_dialog_close = any(r.get("in_dialog") for r in refs)
     is_complex_decision = (
-        any(r.get("role") in ("combobox", "textbox", "checkbox") for r in active_refs)
-        or any(k in combined for k in ("sổ giao dịch", "kết nối", "biên lai", "trạm điều khiển", "biểu mẫu đặt cọc"))
+        has_combobox
+        or any(r.get("role") in ("textbox", "checkbox") for r in active_refs)
+        or any(k in combined for k in ("sổ giao dịch", "kết nối", "biên lai", "trạm điều khiển", "đặt cọc"))
     )
 
     if upgrade_requested or failures >= 3:
@@ -82,10 +99,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         model = "gemini-3.8-flash"
         effort = "low"
         reason = "alert_or_repeated_failure"
-    elif is_complex_decision or has_otp_input:
+    elif is_complex_decision or has_otp_input or context_id is None:
         model = "gemini-3.5-flash-lite"
         effort = "low"
-        reason = f"precision_form_or_rule:{context_id or 'otp'}"
+        reason = f"precision_or_unknown:{context_id or 'general'}"
     elif use_visual:
         model = "gemini-3.1-flash-lite"
         effort = "none"
@@ -97,7 +114,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     else:
         model = "gemini-3.1-flash-lite"
         effort = "none"
-        reason = f"guided_explore:{context_id or 'general'}"
+        reason = f"guided_explore:{context_id}"
 
     return {
         "model": model,

@@ -111,4 +111,20 @@ def run_agent_step(
                 "reason": f"đặt 3 bánh số theo manh mối {lock_code}",
             }
 
+    # Rào chắn 4: Nếu hành động vừa chọn trùng với hành động vừa bị lỗi ở bước ngay trước -> ép chọn lại bằng 3.8-flash
+    tried = memory.get("tried_actions_log") or []
+    if tried and isinstance(tried[-1], Mapping):
+        last_t = tried[-1]
+        if not last_t.get("ok") and str(parsed.get("name") or "") == str(last_t.get("name") or "") and atype == str(last_t.get("action_type") or ""):
+            resp_alt = llm_tools["call_chat"](
+                system_prompt=sys_p,
+                user_text=f"{user_text}\n\nCẢNH BÁO: Hành động '{parsed.get('name')}' vừa bị từ chối ({last_t.get('error_code')}). BẮT BUỘC chọn hành động KHÁC hoặc bổ sung đúng `region`!",
+                model="gemini-3.8-flash",
+                reasoning_effort="low",
+                send_image=False,
+            )
+            p_alt = resp_alt.get("parsed") if isinstance(resp_alt, Mapping) else None
+            if isinstance(p_alt, Mapping):
+                parsed = dict(p_alt)
+
     return parsed
