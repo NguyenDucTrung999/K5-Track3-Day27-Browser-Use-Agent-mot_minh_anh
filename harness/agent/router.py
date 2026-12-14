@@ -97,8 +97,8 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         or any(k in combined for k in ("sổ giao dịch", "kết nối", "biên lai", "trạm điều khiển", "đặt cọc"))
     )
 
-    if upgrade_requested or failures >= 4:
-        model = "gemini-4-hydrogen"
+    if upgrade_requested or failures >= 5:
+        model = "gemini-3.8-flash"
         effort = "low"
         reason = "escalate_hard_recovery"
     elif vision_recovery:
@@ -106,8 +106,10 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         effort = "low"
         reason = "multimodal_shelf_recovery"
     elif failures >= 2:
-        model = "gemini-3.8-flash"
+        model = "gemini-3.5-flash-lite"
         effort = "low"
+        if context_id == "muc_luc" and not use_visual:
+            send_image = True
         reason = "repeated_failure_recovery"
     elif has_alert or is_complex_decision or has_otp_input or context_id is None:
         model = "gemini-3.5-flash-lite"

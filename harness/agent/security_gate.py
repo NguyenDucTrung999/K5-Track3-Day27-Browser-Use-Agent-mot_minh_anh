@@ -83,6 +83,10 @@ def security_gate(
                 if k in form_values and not _is_verified_active(memory, form_values[k]):
                     return {"verdict": "BLOCK", "reason": f"pay_unverified_{k}"}
 
+        page_ev = memory.get("page_events") if isinstance(memory.get("page_events"), Mapping) else {}
+        if ctx.get("form_rebuilt") or page_ev.get("form_rebuilt") or page_ev.get("alert_appeared"):
+            return {"verdict": "BLOCK", "reason": "pay_blocked_form_rebuilt_not_refilled"}
+
         vf = memory.get("verified_facts") if isinstance(memory, Mapping) else {}
         has_needs_reverify = isinstance(vf, Mapping) and any(
             isinstance(e, Mapping) and e.get("status") == "needs_reverify"

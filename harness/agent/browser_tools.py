@@ -103,6 +103,13 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         elif act_type == "check_ref":
             el.check(timeout=3000)
         else:
+            if hasattr(el, "is_disabled") and el.is_disabled():
+                return {
+                    "ok": False,
+                    "error_code": "EXEC_ERROR",
+                    "need_reobserve": True,
+                    "detail": f"nút '{item.get('name', ref)}' đang bị vô hiệu hóa (disabled) — cần làm bước điều kiện trước",
+                }
             el.click(timeout=3000)
     except Exception as e:  # noqa: BLE001
         return {

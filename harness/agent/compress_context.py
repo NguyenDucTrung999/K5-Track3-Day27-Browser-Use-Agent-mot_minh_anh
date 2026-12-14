@@ -184,15 +184,26 @@ def _build_tactical_hint(
         elif close_btn is not None and "khay ví" in close_cf:
             return f"Đã lưu thông tin Khay ví vào <verified_facts>: bấm ref='{close_btn['ref']}' ('{close_btn['name']}') rồi mở Máy thu ngân."
 
-    # 6. Cảnh báo chống lặp nếu 2 bước gần nhất thất bại hoặc trùng nhau
+    # 6. Cảnh báo chống lặp / cấm bấm lại nút bị disabled hoặc EXEC_ERROR
     tried = memory.get("tried_actions_log") or []
+    recent_failed = [
+        str(t.get("name") or "")
+        for t in tried[-6:]
+        if isinstance(t, Mapping) and not t.get("ok") and t.get("name")
+    ]
+    if recent_failed:
+        uniq_bad = list(dict.fromkeys(recent_failed))
+        return (
+            f"CẢNH BÁO: Các nút {uniq_bad} vừa bị từ chối/disabled. "
+            f"TUYỆT ĐỐI KHÔNG bấm lại các nút này — hãy chọn đồ vật/nút KHÁC (hoặc đóng cận cảnh hiện tại để làm bước điều kiện trước)."
+        )
     if len(tried) >= 2:
         last1, last2 = tried[-1], tried[-2]
         if isinstance(last1, Mapping) and isinstance(last2, Mapping):
-            if not last1.get("ok") or last1.get("fingerprint") == last2.get("fingerprint"):
+            if last1.get("fingerprint") == last2.get("fingerprint"):
                 return (
-                    f"CẢNH BÁO CHỐNG LẶP: Hành động gần nhất ('{last1.get('name', '')}', lỗi={last1.get('error_code', '')}) "
-                    f"bị từ chối hoặc lặp lại. BẮT BUỘC chọn hành động KHÁC (hoặc ghi rõ `region` nếu có 2 nút trùng tên)."
+                    f"CẢNH BÁO CHỐNG LẶP: Hành động '{last1.get('name', '')}' vừa lặp lại liên tiếp. "
+                    f"BẮT BUỘC chọn hành động KHÁC."
                 )
 
     return ""
