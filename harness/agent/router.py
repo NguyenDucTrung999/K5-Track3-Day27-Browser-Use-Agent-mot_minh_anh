@@ -50,10 +50,16 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     has_password_input = any(r.get("input_type") == "password" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
+    memory = ctx.get("memory") or {}
+    clues = memory.get("_clues") if isinstance(memory.get("_clues"), dict) else {}
+    has_failed_lock_code = bool(clues.get("failed_codes"))
 
-    # 1. Phát hiện kệ nhiều ảnh -> bật công cụ thị giác `gemini-decision-1`
-    use_visual = len(img_refs) >= 2
-    send_image = use_visual
+    # 1. Phát hiện kệ nhiều ảnh -> lần đầu gọi công cụ thị giác `gemini-decision-1` ($0.0001);
+    # nếu tổ hợp từ lượt chọn trước bị ổ khóa từ chối -> chuyển sang gửi ảnh thật (multimodal vision) cho 3.8-flash!
+    has_shelf_imgs = len(img_refs) >= 2
+    vision_recovery = has_shelf_imgs and has_failed_lock_code
+    use_visual = has_shelf_imgs and not vision_recovery
+    send_image = has_shelf_imgs
 
     # 2. Nhận diện bối cảnh `context_id` theo tín hiệu WAI-ARIA + đồ vật (không phụ thuộc tên cố định)
     has_combobox = any(r.get("role") == "combobox" for r in active_refs)
@@ -69,7 +75,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         k in combined for k in ("thu ngân", "khay ví", "sổ giao dịch", "đặt cọc", "thanh toán", "biên lai")
     ):
         context_id = "thu_ngan"
-    elif use_visual or has_wheel or any(
+    elif has_shelf_imgs or has_wheel or any(
         k in combined for k in ("mục lục", "khoá đồng", "khóa đồng", "ngăn thẻ", "tờ dặn", "giật dây", "giá trưng bày", "vị trí 1")
     ):
         context_id = "muc_luc"
@@ -82,7 +88,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     ):
         context_id = "tien_sanh"
 
-    # 3. Chọn bậc model & reasoning_effort: đủ thông minh để không lặp 60 bước nhưng vẫn tiết kiệm
+    # 3. Chọn bậc model & reasoning_effort: tối ưu chi phí (ưu tiên 2.5/3.1/3.5-flash-lite, chỉ dùng 3.8-flash khi thật cần)
     has_close_up = any(str(r.get("name") or "").startswith("Cất lại:") for r in refs)
     has_dialog_close = any(r.get("in_dialog") for r in refs)
     is_complex_decision = (
@@ -91,18 +97,22 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         or any(k in combined for k in ("sổ giao dịch", "kết nối", "biên lai", "trạm điều khiển", "đặt cọc"))
     )
 
-    if upgrade_requested or failures >= 3:
+    if upgrade_requested or failures >= 4:
         model = "gemini-4-hydrogen"
-        effort = "medium"
+        effort = "low"
         reason = "escalate_hard_recovery"
-    elif has_alert or failures >= 2:
+    elif vision_recovery:
         model = "gemini-3.8-flash"
         effort = "low"
-        reason = "alert_or_repeated_failure"
-    elif is_complex_decision or has_otp_input or context_id is None:
+        reason = "multimodal_shelf_recovery"
+    elif failures >= 2:
+        model = "gemini-3.8-flash"
+        effort = "low"
+        reason = "repeated_failure_recovery"
+    elif has_alert or is_complex_decision or has_otp_input or context_id is None:
         model = "gemini-3.5-flash-lite"
         effort = "low"
-        reason = f"precision_or_unknown:{context_id or 'general'}"
+        reason = f"precision_or_alert:{context_id or 'general'}"
     elif use_visual:
         model = "gemini-3.1-flash-lite"
         effort = "none"

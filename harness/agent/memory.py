@@ -195,10 +195,16 @@ def update_memory(
             step=step,
         )
 
-    if "tờ dặn" in closeup_cf or any(k in text_cf for k in ("hãy lấy giúp", "hãy chọn đúng cuốn", "ấn bản bìa")):
-        lines_clean = [ln.strip() for ln in text.splitlines() if len(ln.strip()) > 25]
+    if (
+        any(k in closeup_cf for k in ("tờ dặn", "ghi chú", "yêu cầu", "thủ thư", "phiếu dặn"))
+        or any(k in text_cf for k in ("hãy lấy giúp", "hãy chọn đúng cuốn", "ấn bản bìa", "nhờ bạn lấy"))
+    ):
+        lines_clean = [
+            ln.strip() for ln in text.splitlines()[2:]
+            if ln.strip() and "cất lại" not in ln.casefold()
+        ]
         if lines_clean:
-            note_txt = " ".join(lines_clean[-3:])[:450]
+            note_txt = " ".join(lines_clean)[:600]
             clues["librarian_request"] = note_txt
             _put_verified(
                 memory,
@@ -208,6 +214,34 @@ def update_memory(
                 channel="note_summary",
                 step=step,
             )
+
+    # Ghi nhận các vị trí kệ sách đã từng bấm rút để tránh kiểm tra lặp khi phục hồi
+    inspected_pos = clues.setdefault("inspected_positions", [])
+    if isinstance(inspected_pos, list):
+        for act in (memory.get("tried_actions_log") or [])[-5:]:
+            if isinstance(act, Mapping):
+                pm = re.search(r"vị trí\s*(\d)", str(act.get("name") or ""), re.IGNORECASE)
+                if pm and int(pm.group(1)) not in inspected_pos:
+                    inspected_pos.append(int(pm.group(1)))
+
+    # Nếu ổ khóa đồng từ chối tổ hợp (M1_UNLOCK_FAIL), đánh dấu mã đó thất bại và xóa ứng viên cũ để tránh lặp vô hạn!
+    alerts_blob = " ".join(str(a) for a in alerts).casefold()
+    if "chưa bật được chốt" in alerts_blob or "chưa khớp" in alerts_blob:
+        failed_codes = clues.setdefault("failed_codes", [])
+        failed_stamps = clues.setdefault("failed_stamps", [])
+        cm = re.search(r"(\d)-(\d)-(\d)", alerts_blob)
+        bad_code = "".join(cm.groups()) if cm else str(clues.get("candidate_lock_code") or "")
+        if bad_code and isinstance(failed_codes, list) and bad_code not in failed_codes:
+            failed_codes.append(bad_code)
+        bad_stamp = str(clues.get("candidate_stamp") or "")
+        if bad_stamp and isinstance(failed_stamps, list) and bad_stamp not in failed_stamps:
+            failed_stamps.append(bad_stamp)
+        clues.pop("candidate_lock_code", None)
+        clues.pop("candidate_stamp", None)
+        memory["unverified_hypotheses"] = [
+            x for x in memory["unverified_hypotheses"]
+            if not (isinstance(x, dict) and x.get("key") in ("artifact_stamp", "candidate_lock_code"))
+        ]
 
     if "hồ sơ" in closeup_cf:
         dossier_txt = " | ".join(ln.strip() for ln in text.splitlines()[2:] if ln.strip() and "cất lại" not in ln.casefold())[:450]
@@ -263,7 +297,11 @@ def update_memory(
             ]
         else:
             existing_vf = memory["verified_facts"].get("artifact_stamp")
-            if not (isinstance(existing_vf, dict) and existing_vf.get("durability") == "durable"):
+            failed_stamps = clues.get("failed_stamps") if isinstance(clues.get("failed_stamps"), list) else []
+            if (
+                not (isinstance(existing_vf, dict) and existing_vf.get("durability") == "durable")
+                and stamp_val not in failed_stamps
+            ):
                 clues["candidate_stamp"] = stamp_val
                 _put_unverified(
                     memory,
@@ -274,20 +312,22 @@ def update_memory(
                     channel="dom_text" if exact_src else "status",
                 )
 
-    # Nếu đã có cả chữ số ngăn kệ (1 số) và ứng viên mã tem LC-XX (2 số), ghép sẵn tổ hợp 3 số ứng viên
+    # Nếu đã có cả chữ số ngăn kệ (1 số) và ứng viên mã tem LC-XX (2 số) chưa bị từ chối, ghép tổ hợp 3 số ứng viên
     cand_stamp = str(clues.get("candidate_stamp") or "")
     d1 = str(clues.get("drawer_digit") or "")
+    failed_codes = clues.get("failed_codes") if isinstance(clues.get("failed_codes"), list) else []
     if len(d1) == 1 and re.fullmatch(r"LC-\d{2}", cand_stamp, re.IGNORECASE):
         lock_code = f"{d1}{cand_stamp[-2:]}"
-        clues["candidate_lock_code"] = lock_code
-        if "artifact_stamp" not in memory["verified_facts"]:
-            _put_unverified(
-                memory,
-                "candidate_lock_code",
-                f"Tổ hợp 3 số ứng viên cho ổ khóa đồng: {lock_code}",
-                step=step,
-                channel="derived",
-            )
+        if lock_code not in failed_codes:
+            clues["candidate_lock_code"] = lock_code
+            if "artifact_stamp" not in memory["verified_facts"]:
+                _put_unverified(
+                    memory,
+                    "candidate_lock_code",
+                    f"Tổ hợp 3 số ứng viên cho ổ khóa đồng: {lock_code}",
+                    step=step,
+                    channel="derived",
+                )
 
     # Nếu vừa mở chốt khóa đồng thành công và qua phòng mới, thăng cấp ứng viên LC-xx từ unverified_hypotheses
     if events["room_changed"]:
