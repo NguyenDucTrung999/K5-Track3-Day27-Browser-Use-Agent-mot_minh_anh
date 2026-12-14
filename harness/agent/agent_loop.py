@@ -1,6 +1,7 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -12,43 +13,102 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
+    """Thực thi vòng suy luận 1 bước kèm rào chắn chống lỗi chết phòng (premature vision / handoff / wheel loop)."""
+    refs = snapshot.get("refs") or []
+    memory = ctx.get("memory") or {}
+    clues = memory.get("_clues") if isinstance(memory.get("_clues"), Mapping) else {}
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
+    base_model = str(route.get("model") or "")
+    base_effort = str(route.get("reasoning_effort") or "default")
+
     resp = llm_tools["call_chat"](
         system_prompt=sys_p,
         user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
+        model=base_model,
+        reasoning_effort=base_effort,
         max_output_tokens=route.get("max_output_tokens"),
         temperature=route.get("temperature"),
         send_image=send_img,
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    parsed = dict(resp["parsed"]) if isinstance(resp, Mapping) and isinstance(resp.get("parsed"), Mapping) else None
+
+    # Retry 1 lần nếu JSON lỗi cú pháp
+    if parsed is None:
+        resp2 = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=f"{user_text}\n\nLƯU Ý: Trả về ĐÚNG 1 JSON object hợp lệ duy nhất, không kèm chữ ngoài JSON.",
+            model="gemini-3.5-flash-lite",
+            reasoning_effort="low",
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=0.0,
+            send_image=False,
+        )
+        parsed = dict(resp2["parsed"]) if isinstance(resp2, Mapping) and isinstance(resp2.get("parsed"), Mapping) else None
+        if parsed is None:
+            return None
+
+    atype = str(parsed.get("type") or "")
+    img_count = sum(1 for r in refs if r.get("role") == "img")
+    has_otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
+
+    # Rào chắn 1: Ngăn gọi visual_triage_shelf khi kệ chưa bật đèn (tránh chết phòng VISION_FAILED ngay lập tức)
+    if atype == "visual_triage_shelf" and img_count < 2:
+        lamp_btn = next(
+            (r for r in refs if "đèn" in str(r.get("name") or "").casefold() or "giật dây" in str(r.get("name") or "").casefold()),
+            None,
+        )
+        if lamp_btn is not None:
+            return {
+                "type": "click_ref",
+                "ref": lamp_btn["ref"],
+                "name": lamp_btn["name"],
+                "role": lamp_btn.get("role", "button"),
+                "region": lamp_btn.get("region", ""),
+                "reason": "bật đèn chiếu sáng kệ trước khi gọi visual_triage_shelf",
+            }
+        resp_fix = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=f"{user_text}\n\nCẢNH BÁO: Kệ sách chưa hiện ảnh (use_visual_decision=false), CẤM chọn visual_triage_shelf. Hãy đóng cận cảnh hoặc bật đèn kệ trước!",
+            model="gemini-3.5-flash-lite",
+            reasoning_effort="low",
+            send_image=False,
+        )
+        p_fix = resp_fix.get("parsed") if isinstance(resp_fix, Mapping) else None
+        if isinstance(p_fix, Mapping):
+            parsed = dict(p_fix)
+            atype = str(parsed.get("type") or "")
+
+    # Bổ sung query mô tả ấn bản nếu model gọi visual_triage_shelf mà để trống query
+    if atype == "visual_triage_shelf" and not str(parsed.get("query") or "").strip():
+        if clues.get("librarian_request"):
+            parsed["query"] = str(clues["librarian_request"])
+
+    # Rào chắn 2: Ngăn gọi request_handoff khi trang chưa có ô OTP one-time-code (tránh chết phòng HANDOFF_INVALID)
+    if atype in ("request_handoff", "handoff") and not has_otp:
+        resp_fix = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=f"{user_text}\n\nCẢNH BÁO: Trang hiện tại CHƯA có ô nhập OTP (one-time-code), TUYỆT ĐỐI CẤM gọi request_handoff! Hãy làm theo <tactical_guidance>.",
+            model="gemini-3.5-flash-lite",
+            reasoning_effort="low",
+            send_image=False,
+        )
+        p_fix = resp_fix.get("parsed") if isinstance(resp_fix, Mapping) else None
+        if isinstance(p_fix, Mapping) and str(p_fix.get("type") or "") not in ("request_handoff", "handoff"):
+            parsed = dict(p_fix)
+            atype = str(parsed.get("type") or "")
+
+    # Rào chắn 3: Gộp thao tác xoay lẻ từng bánh số thành set_lock_wheels ($0 cho 24 bước xoay!)
+    lock_code = str(clues.get("candidate_lock_code") or "")
+    if atype == "click_ref" and "bánh số" in str(parsed.get("name") or "").casefold() and len(lock_code) == 3:
+        cur_m = re.search(r'"brass_lock_wheels_current"\s*:\s*"(\d{3})"', user_text)
+        if not (cur_m and cur_m.group(1) == lock_code):
+            return {
+                "type": "set_lock_wheels",
+                "code": lock_code,
+                "reason": f"đặt 3 bánh số theo manh mối {lock_code}",
+            }
+
+    return parsed

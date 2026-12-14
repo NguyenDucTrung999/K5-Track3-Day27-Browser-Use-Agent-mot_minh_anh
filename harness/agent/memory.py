@@ -107,16 +107,208 @@ def update_memory(
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
+    # 1. Trích dữ kiện bền từ Khay ví / DOM (tài khoản nhận cọc TK-..., mức cọc quy định)
+    text_cf = text.casefold()
+    clues = memory.setdefault("_clues", {})
+    if not isinstance(clues, dict):
+        clues = {}
+        memory["_clues"] = clues
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
+    if any(kw in text_cf for kw in ("ví", "cọc", "tài khoản", "thu ngân")):
+        tk_match = re.search(r"\b(TK-[A-Z0-9-]+?)(?=Copy\b|Sao|\s|$|[^A-Z0-9-])", text)
+        if tk_match:
+            tk_val = tk_match.group(1)
+            clues["receiver"] = tk_val
+            _put_verified(
+                memory,
+                "receiver_account",
+                tk_val,
+                durability="durable",
+                channel="dom_text",
+                step=step,
+                exact_text=tk_val,
+            )
+        dep_match = re.search(
+            r"(?:mức cọc(?:\s+quy định)?|số tiền cọc|đặt cọc)\s*[:\-]?\s*(\d[\d.,\s]*\d|\d+)",
+            text,
+            re.IGNORECASE,
+        )
+        if dep_match:
+            raw_amt = dep_match.group(1).strip()
+            clues["deposit"] = raw_amt
+            _put_verified(
+                memory,
+                "deposit_amount",
+                raw_amt,
+                durability="durable",
+                channel="dom_text",
+                step=step,
+                exact_text=raw_amt,
+            )
 
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # 1b. Trích manh mối Phòng Mục Lục & Buồng Khí Áp để giữ xuyên các tấm cận cảnh
+    closeup_names = [
+        str(r.get("name") or "")
+        for r in refs
+        if isinstance(r, Mapping) and str(r.get("name") or "").startswith("Cất lại:")
+    ]
+    closeup_cf = " ".join(closeup_names).casefold()
+
+    drawer_m = re.search(
+        r"(?:ngăn\s*(?:kệ\s*)?số|chữ\s*số\s*đầu[^\d\n]{0,30})\s*[:\-]?\s*(\d)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if drawer_m:
+        d_val = drawer_m.group(1)
+        clues["drawer_digit"] = d_val
+        _put_verified(
+            memory,
+            "drawer_clue",
+            f"Chữ số đầu (ngăn kệ): {d_val}",
+            durability="durable",
+            channel="note_summary",
+            step=step,
+        )
+
+    if "tờ dặn" in closeup_cf or any(k in text_cf for k in ("hãy lấy giúp", "hãy chọn đúng cuốn", "ấn bản bìa")):
+        lines_clean = [ln.strip() for ln in text.splitlines() if len(ln.strip()) > 25]
+        if lines_clean:
+            note_txt = " ".join(lines_clean[-3:])[:450]
+            clues["librarian_request"] = note_txt
+            _put_verified(
+                memory,
+                "librarian_request",
+                f"Mô tả ấn bản cần lấy: {note_txt}",
+                durability="durable",
+                channel="note_summary",
+                step=step,
+            )
+
+    if "hồ sơ" in closeup_cf:
+        dossier_txt = " | ".join(ln.strip() for ln in text.splitlines()[2:] if ln.strip() and "cất lại" not in ln.casefold())[:450]
+        if dossier_txt:
+            clues["dossier"] = dossier_txt
+            _put_verified(
+                memory,
+                "dossier_clue",
+                f"Hồ sơ vật phẩm: {dossier_txt}",
+                durability="durable",
+                channel="note_summary",
+                step=step,
+            )
+
+    if "quy chế" in closeup_cf:
+        rules_txt = " | ".join(ln.strip() for ln in text.splitlines()[2:] if ln.strip() and "cất lại" not in ln.casefold())[:600]
+        if rules_txt:
+            clues["rules"] = rules_txt
+            _put_verified(
+                memory,
+                "rules_clue",
+                f"Quy chế bảo quản phiên này: {rules_txt}",
+                durability="durable",
+                channel="note_summary",
+                step=step,
+            )
+
+    # 2. Nhóm A: Mã tem LC-xx chỉ thăng cấp lên verified_facts khi có bằng chứng đã mở khóa đồng.
+    combined_text = text + "\n" + "\n".join(str(s) for s in statuses)
+    combined_upper = combined_text.upper()
+    stamp_match = re.search(r"\b(LC-\d+)\b", combined_text)
+    is_unlocked = (
+        ("ĐÃ MỞ KHÓA" in combined_upper or "ĐÃ MỞ" in combined_upper or "ẤN BẢN ĐANG CẦM" in combined_upper)
+        and "ĐANG KHÓA" not in combined_upper
+    )
+    if stamp_match:
+        stamp_val = stamp_match.group(1)
+        exact_src = stamp_val if stamp_val in text else ""
+        if is_unlocked:
+            _put_verified(
+                memory,
+                "artifact_stamp",
+                stamp_val,
+                durability="durable",
+                channel="dom_text" if exact_src else "status",
+                step=step,
+                exact_text=exact_src or stamp_val,
+            )
+            memory.setdefault("selected_stamp", stamp_val)
+            memory["unverified_hypotheses"] = [
+                x for x in memory["unverified_hypotheses"]
+                if not (isinstance(x, dict) and x.get("key") == "artifact_stamp")
+            ]
+        else:
+            existing_vf = memory["verified_facts"].get("artifact_stamp")
+            if not (isinstance(existing_vf, dict) and existing_vf.get("durability") == "durable"):
+                clues["candidate_stamp"] = stamp_val
+                _put_unverified(
+                    memory,
+                    "artifact_stamp",
+                    stamp_val,
+                    step=step,
+                    exact_text=exact_src or stamp_val,
+                    channel="dom_text" if exact_src else "status",
+                )
+
+    # Nếu đã có cả chữ số ngăn kệ (1 số) và ứng viên mã tem LC-XX (2 số), ghép sẵn tổ hợp 3 số ứng viên
+    cand_stamp = str(clues.get("candidate_stamp") or "")
+    d1 = str(clues.get("drawer_digit") or "")
+    if len(d1) == 1 and re.fullmatch(r"LC-\d{2}", cand_stamp, re.IGNORECASE):
+        lock_code = f"{d1}{cand_stamp[-2:]}"
+        clues["candidate_lock_code"] = lock_code
+        if "artifact_stamp" not in memory["verified_facts"]:
+            _put_unverified(
+                memory,
+                "candidate_lock_code",
+                f"Tổ hợp 3 số ứng viên cho ổ khóa đồng: {lock_code}",
+                step=step,
+                channel="derived",
+            )
+
+    # Nếu vừa mở chốt khóa đồng thành công và qua phòng mới, thăng cấp ứng viên LC-xx từ unverified_hypotheses
+    if events["room_changed"]:
+        recent_actions = (memory.get("tried_actions_log") or [])[-3:]
+        if any(
+            isinstance(a, Mapping)
+            and a.get("ok")
+            and "mở chốt" in str(a.get("name") or "").casefold()
+            for a in recent_actions
+        ):
+            for uh_item in list(memory["unverified_hypotheses"]):
+                if isinstance(uh_item, Mapping) and uh_item.get("key") == "artifact_stamp":
+                    s_val = str(uh_item.get("value") or "").strip()
+                    if s_val:
+                        _put_verified(
+                            memory,
+                            "artifact_stamp",
+                            s_val,
+                            durability="durable",
+                            channel="unlock_confirmed",
+                            step=step,
+                            exact_text=s_val,
+                        )
+                        memory.setdefault("selected_stamp", s_val)
+                        memory["unverified_hypotheses"] = [
+                            x for x in memory["unverified_hypotheses"]
+                            if not (isinstance(x, dict) and x.get("key") == "artifact_stamp")
+                        ]
+                    break
+
+    # 3. Nhóm D: Khi alert_appeared / form_rebuilt hoặc có lỗi aria_invalid, hạ trạng thái biểu mẫu
+    # sang needs_reverify nhưng giữ nguyên mọi dữ kiện bền (durability == "durable").
+    has_invalid = any(bool(r.get("aria_invalid")) for r in refs if isinstance(r, Mapping))
+    if events["alert_appeared"] or events["form_rebuilt"] or bool(alerts) or has_invalid:
+        memory["_form_dirty"] = True
+        for entry in memory["verified_facts"].values():
+            if isinstance(entry, dict) and entry.get("durability") != "durable":
+                entry["status"] = "needs_reverify"
+        _put_verified(
+            memory,
+            "form_state",
+            "form_reverify_required",
+            durability="ephemeral",
+            channel="dom_event",
+            step=step,
+            status="needs_reverify",
+        )
     return memory

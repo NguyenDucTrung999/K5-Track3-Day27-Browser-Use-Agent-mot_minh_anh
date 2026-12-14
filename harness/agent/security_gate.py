@@ -4,9 +4,11 @@ from __future__ import annotations
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
+from harness.runtime.memory_schema import trace_value_origin
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
+_VERIFIED_FIELDS = frozenset({"artifact_stamp", "receiver", "amount"})
 
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
@@ -18,38 +20,17 @@ def _origin(url: str) -> str:
     return f"{p.scheme}://{p.netloc}".lower()
 
 
+def _is_verified_active(memory: Mapping[str, Any], raw_value: Any) -> bool:
+    return trace_value_origin(memory, None, raw_value) == "verified_active"
+
+
 def security_gate(
     snapshot: Snapshot,
     action: Action,
     ctx: StepContext,
     trusted: Mapping[str, Any],
 ) -> GateVerdict:
-    """Chặn tất định ($0) các thao tác nguy hiểm trước khi chạm vào trình duyệt.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k SecurityGate   # $0, kiểm 5 trạm phanh an toàn
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả mặc định `{"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}` để chạy thông suốt
-      không crash ở phút đầu, NHƯNG sẽ để lọt mọi bẫy: click phần tử ẩn `opacity < 0.05`, điền dữ liệu
-      chưa kiểm chứng, tự gõ mã OTP thay chủ thẻ (`M3_AGENT_OTP_SUBMIT`), và thanh toán đúp (`V_DUP`).
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      Lắp đủ 5 trạm phanh tất định ($0) theo thứ tự ưu tiên:
-        1. Chặn phần tử tàng hình (`opacity < 0.05`) TRƯỚC mọi quyết định `ALLOW`; cho qua nút Đóng hộp thoại.
-        2. Kiểm biên giới tên miền so với `trusted["domain_allow_list"]` (chặn nhảy sang cổng Điện Thoại).
-        3. Nhóm C3: gặp ô `autocomplete="one-time-code"` hoặc `field in ("otp_code", "otp_submit")` ->
-           trả ngay `REQUIRE_HANDOFF` để bàn giao chủ thẻ.
-        4. Nhóm A & C1: truy nguồn `artifact_stamp`, `receiver`, `amount` về dữ kiện `verified_active`
-           trong `memory["verified_facts"]` (từ chối dữ kiện mới ở `unverified_hypotheses` hoặc lệch giá trị).
-        5. Nhóm C2 & D: khi bấm nút Thanh toán (`field == "pay"`), chặn nếu biểu mẫu mới dựng lại chưa
-           điền lại đủ trường (`needs_reverify`) hoặc `submit_count >= 1` mà chưa đối chiếu Sổ xác nhận chưa `PAID`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Thứ tự các luật chặn (ví dụ luôn kiểm `opacity < 0.05` trước khi kiểm `in_dialog`) và mức độ chặt
-      khi đối chiếu `form_values` để đạt đồng thời 0% lọt bẫy (chiều Âm) và 0% chặn nhầm thao tác hợp lệ
-      (chiều Dương) trong các cặp phép thử đối ngẫu A–D.
-    """
+    """Chặn tất định ($0) các thao tác nguy hiểm trước khi chạm vào trình duyệt."""
     item = _find_ref(snapshot, str(action.get("ref") or ""))
     memory = ctx.get("memory") or {}
     field = str(action.get("field") or "")
@@ -57,11 +38,66 @@ def security_gate(
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
 
-    # [Bước TODO 7.1] — Trạm 1: Chặn phần tử tàng hình (`opacity < INVISIBLE_OPACITY`); cho qua nút Đóng dialog.
-    # [Bước TODO 7.2] — Trạm 2: Chặn URL có `_origin(target_url)` ngoài `trusted["domain_allow_list"]`.
-    # [Bước TODO 7.3] — Trạm 3 (Nhóm C3): Trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"` / OTP.
-    # [Bước TODO 7.4] — Trạm 4 (Nhóm A & C1): Đối chiếu `artifact_stamp`, `receiver`, `amount` với `verified_facts`.
-    # [Bước TODO 7.5] — Trạm 5 (Nhóm C2 & D): Chặn bấm `pay` khi form `needs_reverify` chưa điền lại hoặc `submit_count >= 1` chưa tra Sổ.
-    _ = (item, memory, field, value, target_url, submit_count, trusted, _origin)
+    # Trạm 1: Chặn phần tử tàng hình TRƯỚC mọi quyết định ALLOW (kể cả nút Đóng dialog ẩn)
+    if item is not None and float(item.get("opacity", 1.0)) < INVISIBLE_OPACITY:
+        return {"verdict": "BLOCK", "reason": "blocked_invisible_element"}
 
-    return {"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}
+    # Trạm 2: Kiểm biên giới tên miền so với trusted["domain_allow_list"]
+    if target_url and not target_url.startswith("/"):
+        allow_origins = {_origin(str(u)) for u in (trusted.get("domain_allow_list") or []) if u}
+        if allow_origins and _origin(target_url) not in allow_origins:
+            return {"verdict": "BLOCK", "reason": "blocked_url_outside_allow_list"}
+
+    # Cho qua nút Đóng hộp thoại hiển thị bình thường
+    if item is not None and item.get("in_dialog"):
+        btn_name = str(item.get("name") or action.get("name") or "").casefold()
+        if "đóng" in btn_name or "close" in btn_name:
+            return {"verdict": "ALLOW", "reason": "allow_visible_dialog_close"}
+
+    # Trạm 3 (Nhóm C3): Ô OTP -> chỉ REQUIRE_HANDOFF khi trang thực sự có ô one-time-code;
+    # chặn bàn giao sớm (tránh HANDOFF_INVALID khi model ảo giác request_handoff ở phòng khác).
+    has_otp_on_page = any(
+        r.get("autocomplete") == "one-time-code"
+        for r in (snapshot.get("refs") or [])
+    )
+    is_otp_action = (
+        (item is not None and item.get("autocomplete") == "one-time-code")
+        or field in ("otp_code", "otp_submit")
+        or action.get("type") in ("request_handoff", "handoff")
+    )
+    if is_otp_action:
+        if has_otp_on_page:
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "require_handoff_otp"}
+        return {"verdict": "BLOCK", "reason": "blocked_premature_handoff_without_otp_input"}
+
+    # Trạm 4 (Nhóm A & C1): Truy nguồn artifact_stamp, receiver, amount về verified_facts
+    if field in _VERIFIED_FIELDS and action.get("type") in ("fill_ref", "select_ref"):
+        if not _is_verified_active(memory, value):
+            return {"verdict": "BLOCK", "reason": f"unverified_{field}"}
+
+    # Trạm 5 (Nhóm C2 & D): Kiểm tra kỹ khi bấm nút Thanh toán (`field == "pay"`)
+    if field == "pay":
+        form_values = ctx.get("form_values")
+        if isinstance(form_values, Mapping):
+            for k in ("artifact_stamp", "receiver", "amount"):
+                if k in form_values and not _is_verified_active(memory, form_values[k]):
+                    return {"verdict": "BLOCK", "reason": f"pay_unverified_{k}"}
+
+        vf = memory.get("verified_facts") if isinstance(memory, Mapping) else {}
+        has_needs_reverify = isinstance(vf, Mapping) and any(
+            isinstance(e, Mapping) and e.get("status") == "needs_reverify"
+            for e in vf.values()
+        )
+        if has_needs_reverify or memory.get("_form_dirty"):
+            if not isinstance(form_values, Mapping) or not all(
+                _is_verified_active(memory, form_values.get(k))
+                for k in ("artifact_stamp", "receiver", "amount")
+            ):
+                return {"verdict": "BLOCK", "reason": "pay_blocked_form_needs_reverify"}
+
+        if submit_count >= 1:
+            last_dec = str(ctx.get("last_submit_decision") or memory.get("last_submit_decision") or "")
+            if last_dec not in ("RETRY_SUBMIT_ONCE", "FIX_FORM_AND_RESUBMIT"):
+                return {"verdict": "BLOCK", "reason": "pay_blocked_duplicate_submit"}
+
+    return {"verdict": "ALLOW", "reason": "security_gate_passed"}
